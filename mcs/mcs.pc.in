@@ -7,3 +7,4 @@ Description: media controller service library
 Version: @VERSION@
 Libs: -L${libdir}
 Cflags: -I${includedir}
+
