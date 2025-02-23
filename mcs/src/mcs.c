@@ -219,29 +219,55 @@ enum stream_type {
     STREAM_COMPRESS,
 };
 
+enum xml_tags_t {
+    TAG_ROOT,
+    TAG_DEVICE,
+    TAG_USECASE
+};
+
 struct platform_xml_data{
     char data_buf[1024];
     size_t offs;
+    enum xml_tags_t tag;
+};
+
+struct mcs_cal_key {
+    struct listnode list_node;
+    struct agm_key_value ckv;
+};
+
+struct usecase_def {
+    struct listnode list_node;
+    uint32_t stream_type;
+    struct listnode ckv_list;
 };
 
 struct mcs_dev_def {
-   int32_t key_value;
-   char snd_device_name[24];
-   char back_end_name[32];
-   struct listnode list_node;
+    struct listnode list_node;
+    int32_t key_value;
+    char snd_device_name[24];
+    char back_end_name[32];
+    struct listnode usecase_list;
 };
+
+static struct agm_key_value default_ckv_list[] = {{VOLUME, LEVEL_0}};
 
 static int parse_and_update_audio_defs(char* adev_info_xml_file);
 static void start_tag(void *userdata, const XML_Char *tag_name,
     const XML_Char **attr);
 static void end_tag(void *userdata, const XML_Char *tag_name);
 static void handle_data(void *userdata, const char *s, int len);
-static void process_device_data(struct platform_xml_data *data,const XML_Char **attr);
+static void process_device_data(struct platform_xml_data *data,const XML_Char *tag_name);
+static void process_usecase_data(struct platform_xml_data *data,const XML_Char *tag_name);
+static void configure_device_list();
+static void configure_usecase_list();
+static void process_cal_data(struct platform_xml_data *data, const XML_Char **attr, const XML_Char *tag_name);
 static int32_t convert_char_to_hex(char* num);
+static void remove_spaces_from_string(char* str);
 
 static int set_device_media_config(struct mixer *mixer, unsigned int channels,
                 unsigned int rate, unsigned int bits, char *intf_name);
-static int set_metadata(struct mixer *mixer, int device, uint32_t val,
+static int set_metadata(struct mixer *mixer, int device, int device_id, uint32_t val,
                 enum stream_type stype, char *intf_name,
                 mcs_play_t *mcs_param);
 
@@ -774,6 +800,7 @@ int32_t process_playback_request(uint8_t cmd,
     unsigned int channels = 1;
     unsigned int bit_width = 16;
     uint8_t ch_mask = 0;
+    int device_id = 0;
 
     if (ctxt == NULL) {
         AR_LOG_ERR(LOG_TAG, "%s:%d null pointer", __func__, __LINE__);
@@ -815,6 +842,7 @@ int32_t process_playback_request(uint8_t cmd,
                             AR_LOG_ERR(LOG_TAG, "error in getting snd device name");
                             return ret;
                         }
+                        device_id = param->graph_key_vector.kvp[i].value;
                     }
                 }
             }
@@ -832,7 +860,7 @@ int32_t process_playback_request(uint8_t cmd,
                 return AR_EFAILED;
             }
           /* set audio interface metadata mixer control */
-            if (set_metadata(mcs_info->mixer, ctxt->device, PCM_LL_PLAYBACK,
+            if (set_metadata(mcs_info->mixer, ctxt->device, device_id, PCM_LL_PLAYBACK,
                                                   STREAM_PCM, NULL, param)) {
                 AR_LOG_INFO(LOG_TAG, "Failed to set pcm metadata\n");
                 return AR_EFAILED;
@@ -920,7 +948,7 @@ static int set_device_media_config(struct mixer *mixer, unsigned int channels,
 }
 
 
-static int set_metadata(struct mixer *mixer, int device, uint32_t val,
+static int set_metadata(struct mixer *mixer, int device, int device_id, uint32_t val,
                  enum stream_type stype, char *intf_name,
                  mcs_play_t *mcs_param)
 {
@@ -935,9 +963,52 @@ static int set_metadata(struct mixer *mixer, int device, uint32_t val,
     uint32_t gkv_size, ckv_size, prop_size, index = 0;
     int ctl_len = 0, ret = 0, offset = 0;
     char *type = "ZERO";
+    struct usecase_def *curr_usecase = NULL;
 
     if (intf_name)
         type = intf_name;
+
+    /*If ckv entry is present for coming device_id and usecase then update num_ckv*/
+    if (!list_empty(&mcs_info->devs_list)) {
+        struct listnode *dev_node = NULL;
+        struct mcs_dev_def *dev_pair = NULL;
+
+        list_for_each(dev_node, &mcs_info->devs_list) {
+            dev_pair = node_to_item(dev_node, struct mcs_dev_def, list_node);
+
+            if (dev_pair) {
+                if ((dev_pair->key_value == device_id) &&
+                    !list_empty(&dev_pair->usecase_list)) {
+                    struct listnode *usecase_node = NULL;
+                    struct usecase_def *usecase_pair = NULL;
+
+                    list_for_each(usecase_node, &dev_pair->usecase_list) {
+                        usecase_pair = node_to_item(usecase_node, struct usecase_def, list_node);
+
+                        if (usecase_pair) {
+                            if ((usecase_pair->stream_type == val) && !list_empty(&usecase_pair->ckv_list)) {
+                                curr_usecase = usecase_pair;
+                                struct listnode *ckv_node = NULL;
+                                num_ckv = 0;
+
+                                list_for_each(ckv_node, &usecase_pair->ckv_list) {
+                                    num_ckv++;
+                                }
+                            }
+                        } else {
+                            AR_LOG_ERR(LOG_TAG, "%s: Invalid usecase pair list", __func__);
+                            ret = -EINVAL;
+                            goto err_ret;
+                        }
+                    }
+                }
+            } else {
+                AR_LOG_ERR(LOG_TAG, "%s: Invalid dev pair list", __func__);
+                ret = -EINVAL;
+                goto err_ret;
+            }
+        }
+    }
 
     ret = set_agm_stream_metadata_type(device, type, stype);
     if (ret)
@@ -970,9 +1041,31 @@ static int set_metadata(struct mixer *mixer, int device, uint32_t val,
         goto free_ckv;
     }
 
-    index = 0;
-    ckv[index].key = VOLUME;
-    ckv[index].value = LEVEL_0;
+    /*If ckv entry is present for curr usecase then update ckv list, else assign default*/
+    if (curr_usecase && (curr_usecase->stream_type == val) &&
+       !list_empty(&curr_usecase->ckv_list)) {
+        struct listnode *ckv_node = NULL;
+        struct mcs_cal_key *ckv_pair = NULL;
+        index = 0;
+
+        list_for_each(ckv_node, &curr_usecase->ckv_list) {
+            ckv_pair = node_to_item(ckv_node, struct mcs_cal_key, list_node);
+
+            if (ckv_pair) {
+                ckv[index].key = ckv_pair->ckv.key;
+                ckv[index].value = ckv_pair->ckv.value;
+                index++;
+            } else {
+                AR_LOG_ERR(LOG_TAG, "%s: Invalid ckv pair list", __func__);
+                ret = -EINVAL;
+                goto free_prop;
+            }
+        }
+    } else {
+        index = 0;
+        ckv[index].key = VOLUME;
+        ckv[index].value = LEVEL_0;
+    }
 
     prop->prop_id = 0;  //Update prop_id here
     prop->num_values = num_props;
@@ -1437,6 +1530,7 @@ int32_t process_record_request(uint8_t cmd,
     stream_config.sample_rate = 48000;
     stream_config.channels = 1;
     stream_config.bit_width = 16;
+    int device_id = 0;
 
     if (ctxt == NULL) {
         AR_LOG_ERR(LOG_TAG, "%s:%d null pointer", __func__, __LINE__);
@@ -1494,6 +1588,7 @@ int32_t process_record_request(uint8_t cmd,
                             AR_LOG_ERR(LOG_TAG, "error in getting snd device name");
                             return AR_EFAILED;
                         }
+                        device_id = param->graph_key_vector.kvp[i].value;
                     }
                 }
             }
@@ -1515,8 +1610,8 @@ int32_t process_record_request(uint8_t cmd,
                 return AR_EFAILED;
             }
 
-            if (set_metadata(mcs_info->mixer, ctxt->device, PCM_RECORD,
-                                                 STREAM_PCM, NULL, (mcs_play_t *)param)) {
+            if (set_metadata(mcs_info->mixer, ctxt->device, device_id, PCM_RECORD,
+                                                 STREAM_PCM, NULL, param)) {
                 AR_LOG_INFO(LOG_TAG, "Failed to set pcm metadata\n");
                 return AR_EFAILED;
             }
@@ -1890,12 +1985,41 @@ int32_t ats_mcs_deinit(void)
     }
 
     if(!list_empty(&mcs_info->devs_list)) {
-        struct listnode *pv_pair_node, *temp;
-        struct mcs_dev_def *pv_pair;
-        list_for_each_safe(pv_pair_node, temp, &mcs_info->devs_list) {
-            pv_pair = node_to_item(pv_pair_node, struct mcs_dev_def, list_node);
-            list_remove(pv_pair_node);
-            free(pv_pair);
+        struct listnode *dev_node, *usecase_node, *ckv_node, *temp, *temp2, *temp3;
+        struct mcs_dev_def *dev_item = NULL;
+        struct usecase_def *usecase_item = NULL;
+        struct mcs_cal_key *ckv_item = NULL;
+
+        list_for_each_safe(dev_node, temp, &mcs_info->devs_list) {
+            dev_item = node_to_item(dev_node, struct mcs_dev_def, list_node);
+
+            if (dev_item) {
+                if (!list_empty(&dev_item->usecase_list)) {
+                    list_for_each_safe(usecase_node, temp2, &dev_item->usecase_list) {
+                        usecase_item = node_to_item(usecase_node, struct usecase_def, list_node);
+
+                        if (usecase_item) {
+                            if (!list_empty(&usecase_item->ckv_list)) {
+                                list_for_each_safe(ckv_node, temp3, &usecase_item->ckv_list) {
+                                    ckv_item = node_to_item(ckv_node, struct mcs_cal_key, list_node);
+
+                                    if (ckv_item) {
+                                        list_remove(ckv_node);
+                                        free(ckv_item);
+                                        ckv_item = NULL;
+                                    }
+                                }
+                            }
+                        }
+                        list_remove(usecase_node);
+                        free(usecase_item);
+                        usecase_item = NULL;
+                    }
+                }
+            }
+            list_remove(dev_node);
+            free(dev_item);
+            dev_item = NULL;
         }
     }
 
@@ -1948,34 +2072,185 @@ static int32_t convert_char_to_hex(char* num)
     return (int32_t) hexNum;
 }
 
-static void process_device_data(struct platform_xml_data *data,const XML_Char **attr)
+static void remove_spaces_from_string(char* str)
 {
-    struct mcs_dev_def *item = NULL;
+    int i = 0, j = 0;
 
-    if (strcmp(attr[0], "key_value") != 0) {
-        AR_LOG_ERR(LOG_TAG,"'key_value' not found");
-        goto done;
+    if (str == NULL)
+        return;
+
+    while (str[i] != '\0')
+    {
+        if (str[i] != ' ' && str[i] != '\n')
+            str[j++] = str[i];
+        i++;
+    }
+    str[j] = '\0';
+}
+
+static void process_device_data(struct platform_xml_data *data,const XML_Char *tag_name)
+{
+    struct mcs_dev_def *dev_node = NULL;
+
+    if (!(data && tag_name))
+        return;
+
+    if (data->offs <= 0)
+        return;
+    data->data_buf[data->offs] = '\0';
+
+    if (data->tag == TAG_DEVICE) {
+        remove_spaces_from_string(data->data_buf);
+        dev_node = node_to_item(list_tail(&mcs_info->devs_list), struct mcs_dev_def, list_node);
+
+        if (dev_node) {
+            if (!strcmp(tag_name, "id")) {
+                dev_node->key_value = convert_char_to_hex(data->data_buf);
+            } else if (!strcmp(tag_name, "back_end_name")) {
+                strlcpy(dev_node->back_end_name, data->data_buf, strlen(data->data_buf)+1);
+            } else if (!strcmp(tag_name, "snd_device_name")) {
+                strlcpy(dev_node->snd_device_name, data->data_buf, strlen(data->data_buf)+1);
+            }
+        }
     }
 
-    if (strcmp(attr[2], "snd_device_name") != 0) {
-        AR_LOG_ERR(LOG_TAG,"'snd_device_name' not found");
-        goto done;
-    }
+    return;
+}
 
-    if (strcmp(attr[4], "back_end_name") != 0) {
-        AR_LOG_ERR(LOG_TAG,"'back_end_name' not found");
-        goto done;
-    }
+static void configure_device_list()
+{
+    struct mcs_dev_def *dev_item = NULL;
 
-    item = calloc(1, sizeof(struct mcs_dev_def));
-    if (!item) {
+    dev_item = calloc(1, sizeof(struct mcs_dev_def));
+
+    if (!dev_item) {
         AR_LOG_ERR(LOG_TAG, "Unable to allocate memory");
         return;
     }
-    item->key_value = convert_char_to_hex(attr[1]);
-    strlcpy(item->snd_device_name, attr[3], strlen(attr[3])+1);
-    strlcpy(item->back_end_name, attr[5], strlen(attr[5])+1);
-    list_add_tail(&mcs_info->devs_list, &item->list_node);
+
+    list_init(&dev_item->usecase_list);
+
+    list_add_tail(&mcs_info->devs_list, &dev_item->list_node);
+}
+
+static void configure_usecase_list()
+{
+    struct mcs_dev_def *dev_node = NULL;
+    struct usecase_def *usecase_item = NULL;
+
+    /*fetch the last device node*/
+    dev_node = node_to_item(list_tail(&mcs_info->devs_list), struct mcs_dev_def, list_node);
+    if (dev_node) {
+        usecase_item = calloc(1, sizeof(struct usecase_def));
+        if (!usecase_item) {
+            AR_LOG_ERR(LOG_TAG, "Unable to allocate memory");
+            return;
+        }
+        list_init(&usecase_item->ckv_list);
+        list_add_tail(&dev_node->usecase_list, &usecase_item->list_node);
+    }
+
+    return;
+}
+
+static void process_usecase_data(struct platform_xml_data *data,const XML_Char *tag_name)
+{
+    struct mcs_dev_def *dev_node = NULL;
+    struct usecase_def *usecase_node = NULL;
+
+    if (!(data && tag_name))
+        return;
+
+    if (data->offs <= 0)
+        return;
+
+    data->data_buf[data->offs] = '\0';
+
+    if (data->tag == TAG_USECASE) {
+        remove_spaces_from_string(data->data_buf);
+        /*fetch the last device node*/
+        dev_node = node_to_item(list_tail(&mcs_info->devs_list), struct mcs_dev_def, list_node);
+        if (dev_node) {
+            /*fetch the last usecase node*/
+            usecase_node = node_to_item(list_tail(&dev_node->usecase_list), struct usecase_def, list_node);
+            if (usecase_node) {
+                if (!strcmp(tag_name, "type")) {
+                    usecase_node->stream_type =  convert_char_to_hex(data->data_buf);
+                }
+            }
+        }
+    }
+
+    return;
+}
+
+static void process_cal_data(struct platform_xml_data *data, const XML_Char **attr, const XML_Char *tag_name)
+{
+    struct mcs_dev_def *dev_node = NULL;
+    struct usecase_def *usecase_node = NULL;
+    struct mcs_cal_key *ckv_item = NULL, *ckv_node = NULL;
+    struct listnode *pv_pair_node = NULL, *temp = NULL;
+    int index;
+
+    if (!(data && tag_name && attr))
+        return;
+
+    if (data->offs <= 0)
+        return;
+
+    data->data_buf[data->offs] = '\0';
+
+    if (data->tag == TAG_USECASE) {
+        if (!strcmp(tag_name, "ckv")) {
+            if (strcmp(attr[0], "key") != 0 && strcmp(attr[2], "value") != 0) {
+                AR_LOG_ERR(LOG_TAG,"'key_value' not found");
+                goto done;
+            }
+            remove_spaces_from_string(data->data_buf);
+            /*fetch the last device node*/
+            dev_node = node_to_item(list_tail(&mcs_info->devs_list), struct mcs_dev_def, list_node);
+            if (dev_node) {
+                /*fetch the last usecase node*/
+                usecase_node = node_to_item(list_tail(&dev_node->usecase_list), struct usecase_def, list_node);
+                if (usecase_node) {
+                    /*Add the default ckv's to the list*/
+                    for (index = 0 ; index < sizeof(default_ckv_list)/sizeof(default_ckv_list[0]) ; index++) {
+                        ckv_item = calloc(1, sizeof(struct mcs_cal_key));
+                        if (!ckv_item) {
+                            AR_LOG_ERR(LOG_TAG, "Unable to allocate memory");
+                            return;
+                        }
+                        ckv_item->ckv.key = default_ckv_list[index].key;
+                        ckv_item->ckv.value = default_ckv_list[index].value;
+                        list_add_tail(&usecase_node->ckv_list, &ckv_item->list_node);
+                    }
+
+                    /*Add xml ckv only if its not found in default ckv list,
+                      else update the value if its not same*/
+                    list_for_each_safe(pv_pair_node, temp, &usecase_node->ckv_list) {
+                        ckv_node = node_to_item(pv_pair_node, struct mcs_cal_key, list_node);
+                        if (ckv_node) {
+                            if (ckv_node->ckv.key == convert_char_to_hex(attr[1])) {
+                                if (ckv_node->ckv.value != convert_char_to_hex(attr[3])) {
+                                    ckv_node->ckv.value = convert_char_to_hex(attr[3]);
+                                }
+                                goto done;
+                            }
+                        }
+                    }
+
+                    ckv_item = calloc(1, sizeof(struct mcs_cal_key));
+                    if (!ckv_item) {
+                        AR_LOG_ERR(LOG_TAG, "Unable to allocate memory");
+                        return;
+                    }
+                    ckv_item->ckv.key = convert_char_to_hex(attr[1]);
+                    ckv_item->ckv.value = convert_char_to_hex(attr[3]);
+                    list_add_tail(&usecase_node->ckv_list, &ckv_item->list_node);
+                }
+            }
+        }
+    }
 done:
     return;
 }
@@ -1985,11 +2260,23 @@ static void start_tag(void *userdata, const XML_Char *tag_name,
 {
     struct platform_xml_data *data = ( struct platform_xml_data *)userdata;
 
+    if (!(data && tag_name && attr)) {
+        AR_LOG_ERR(LOG_TAG,"Invalid data or tag name");
+        return;
+    }
+
     AR_LOG_DEBUG(LOG_TAG,"start_tag: %s", tag_name);
     if (!strcmp(tag_name, "mcs_defs")) {
+        data->tag = TAG_ROOT;
         return;
     } else if (!strcmp(tag_name, "device")) {
-        process_device_data(data, attr);
+        data->tag = TAG_DEVICE;
+        configure_device_list();
+    } else if (!strcmp(tag_name, "usecase")) {
+        data->tag = TAG_USECASE;
+        configure_usecase_list();
+    } else if (!strcmp(tag_name, "ckv")) {
+        process_cal_data(data, attr, tag_name);
     } else {
         AR_LOG_INFO(LOG_TAG,"No matching Tag found");
     }
@@ -1999,8 +2286,21 @@ static void end_tag(void *userdata, const XML_Char *tag_name)
 {
     struct platform_xml_data *data = ( struct platform_xml_data *)userdata;
 
+    if (!(data && tag_name)) {
+        AR_LOG_ERR(LOG_TAG,"Invalid data or tag name");
+        return;
+    }
+
     AR_LOG_DEBUG(LOG_TAG,"end_tag: %s", tag_name);
-    if (!strcmp(tag_name, "device")) {
+    process_device_data(data, tag_name);
+    process_usecase_data(data, tag_name);
+
+    /*re-setting the data buf*/
+    data->offs = 0;
+    data->data_buf[data->offs] = '\0';
+
+    if (!strcmp(tag_name, "usecase")) {
+        data->tag = TAG_DEVICE;
         return;
     }
 }
@@ -2008,6 +2308,11 @@ static void end_tag(void *userdata, const XML_Char *tag_name)
 static void handle_data(void *userdata, const char *s, int len)
 {
     struct platform_xml_data *data = (struct platform_xml_data *)userdata;
+
+    if (!(data && s)) {
+        AR_LOG_ERR(LOG_TAG,"Invalid data or string");
+        return;
+    }
 
     if (len + data->offs >= sizeof(data->data_buf) ) {
        data->offs += len;
@@ -2076,15 +2381,43 @@ static int parse_and_update_audio_defs(char* adev_info_xml_file)
     }
 
 freeParser:
-    if(ret != 0)
-    {
+    if(ret != 0) {
         if(!list_empty(&mcs_info->devs_list)) {
-            struct listnode *pv_pair_node, *temp;
-            struct mcs_dev_def *pv_pair;
-            list_for_each_safe(pv_pair_node, temp, &mcs_info->devs_list) {
-                pv_pair = node_to_item(pv_pair_node, struct mcs_dev_def, list_node);
-                list_remove(pv_pair_node);
-                free(pv_pair);
+            struct listnode *dev_node, *usecase_node, *ckv_node, *temp, *temp2, *temp3;
+            struct mcs_dev_def *dev_item = NULL;
+            struct usecase_def *usecase_item = NULL;
+            struct mcs_cal_key *ckv_item = NULL;
+
+            list_for_each_safe(dev_node, temp, &mcs_info->devs_list) {
+                dev_item = node_to_item(dev_node, struct mcs_dev_def, list_node);
+
+                if (dev_item) {
+                    if (!list_empty(&dev_item->usecase_list)) {
+                        list_for_each_safe(usecase_node, temp2, &dev_item->usecase_list) {
+                            usecase_item = node_to_item(usecase_node, struct usecase_def, list_node);
+
+                            if (usecase_item) {
+                                if (!list_empty(&usecase_item->ckv_list)) {
+                                    list_for_each_safe(ckv_node, temp3, &usecase_item->ckv_list) {
+                                        ckv_item = node_to_item(ckv_node, struct mcs_cal_key, list_node);
+
+                                        if (ckv_item) {
+                                            list_remove(ckv_node);
+                                            free(ckv_item);
+                                            ckv_item = NULL;
+                                        }
+                                    }
+                                    list_remove(usecase_node);
+                                    free(usecase_item);
+                                    usecase_item = NULL;
+                                }
+                            }
+                        }
+                    }
+                }
+                list_remove(dev_node);
+                free(dev_item);
+                dev_item = NULL;
             }
         }
     }
