@@ -1803,7 +1803,8 @@ static int set_metadata(struct mixer *mixer, int device, int device_id, uint32_t
             break;
     }
     free_mixer_str:
-        free(mixer_str);
+        if(mixer_str)
+            free(mixer_str);
     free_prop:
         free(prop);
     free_ckv:
@@ -3460,9 +3461,9 @@ static void process_device_data(struct platform_xml_data *data,const XML_Char *t
             if (!strcmp(tag_name, "id")) {
                 dev_node->key_value = convert_char_to_hex(data->data_buf);
             } else if (!strcmp(tag_name, "back_end_name")) {
-                strlcpy(dev_node->back_end_name, data->data_buf, strlen(data->data_buf)+1);
+                strlcpy(dev_node->back_end_name, data->data_buf, sizeof(dev_node->back_end_name));
             } else if (!strcmp(tag_name, "snd_device_name")) {
-                strlcpy(dev_node->snd_device_name, data->data_buf, strlen(data->data_buf)+1);
+                strlcpy(dev_node->snd_device_name, data->data_buf, sizeof(dev_node->snd_device_name));
             }
         }
     }
