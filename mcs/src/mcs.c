@@ -1509,7 +1509,7 @@ static int set_metadata(struct mixer *mixer, int device, int device_id, uint32_t
 {
     char *stream = "PCM";
     char *control = "metadata";
-    char *mixer_str;
+    char *mixer_str = NULL;
     struct mixer_ctl *ctl;
     uint8_t *metadata = NULL;
     struct agm_key_value *gkv = NULL, *ckv = NULL;
