@@ -26,12 +26,11 @@
  * OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN
  * IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  *
- * Changes from Qualcomm Innovation Center, Inc. are provided under the following license:
- *
- * Copyright (c) 2024 Qualcomm Innovation Center, Inc. All rights reserved.
+ * Changes from Qualcomm Technologies, Inc. are provided under the following license:
+ * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
  * SPDX-License-Identifier: BSD-3-Clause-Clear
  */
- 
+
 #define LOG_TAG "MCS"
 
 #include <tinyalsa/asoundlib.h>
@@ -74,14 +73,7 @@
 #define AUDIO_INTERFACE_RX "CODEC_DMA-LPAIF_WSA-RX-0"
 #define AUDIO_INTERFACE_TX "CODEC_DMA-LPAIF_RXTX-TX-3"
 #define PARAM_ID_MFC_OUTPUT_MEDIA_FORMAT 0x08001024
-
-#if defined (LINUX_ENABLED)
-    #define MIXER_XML_BASE_STRING_NAME "mixer_paths_wsa"
-#elif defined (FEATURE_IPQ_OPENWRT)
-    #define MIXER_XML_BASE_STRING_NAME "mixer_paths"
-#else
-    #define MIXER_XML_BASE_STRING_NAME "mixer_paths"
-#endif
+#define MIXER_XML_BASE_STRING_NAME "mixer_paths"
 
 #define ID_RIFF 0x46464952
 #define ID_WAVE 0x45564157
@@ -1524,7 +1516,7 @@ int32_t process_record_request(uint8_t cmd,
             }
 
             if (set_metadata(mcs_info->mixer, ctxt->device, PCM_RECORD,
-                                                 STREAM_PCM, NULL, param)) {
+                                                 STREAM_PCM, NULL, (mcs_play_t *)param)) {
                 AR_LOG_INFO(LOG_TAG, "Failed to set pcm metadata\n");
                 return AR_EFAILED;
             }
@@ -1647,18 +1639,24 @@ int32_t mcs_init(void)
     int snd_card;
     struct audio_mixer* tmp_mixer = NULL;
 
+    bool enable_mcs = property_get_bool("persist.vendor.audio.enablemcs", false);
+    if (!enable_mcs) {
+        AR_LOG_INFO(LOG_TAG, "mcs disabled");
+        return AR_EFAILED;
+    }
+
     do {
         /* Look for only default codec sound card */
         /* Ignore USB sound card if detected */
         snd_card = 0;
         while (snd_card < MAX_SND_CARD) {
             tmp_mixer = NULL;
-            tmp_mixer = mixer_open(snd_card);
+            tmp_mixer = (struct audio_mixer *)mixer_open(snd_card);
             if (tmp_mixer) {
-                snd_card_name = strdup(mixer_get_name(tmp_mixer));
+                snd_card_name = strdup(mixer_get_name((struct mixer *)tmp_mixer));
                 if (!snd_card_name) {
                     AR_LOG_ERR(LOG_TAG, "failed to allocate memory for snd_card_name");
-                    mixer_close(tmp_mixer);
+                    mixer_close((struct mixer *)tmp_mixer);
                     ret = -EINVAL;
                     goto err_mcs;
                 }
@@ -1668,6 +1666,7 @@ int32_t mcs_init(void)
                 /* TODO: Needs to extend for new targets */
                 if (strstr(snd_card_name, "kona") ||
                     strstr(snd_card_name, "sm8150") ||
+                    strstr(snd_card_name, "sm6150") ||
                     strstr(snd_card_name, "lahaina") ||
                     strstr(snd_card_name, "waipio") ||
                     strstr(snd_card_name, "kalama") ||
@@ -1679,7 +1678,8 @@ int32_t mcs_init(void)
                     strstr(snd_card_name, "monaco") ||
                     strstr(snd_card_name, "canoe") ||
                     strstr(snd_card_name, "vienna") ||
-                    strstr(snd_card_name, "sun")) {
+                    strstr(snd_card_name, "sun") ||
+                    strstr(snd_card_name, "kera")) {
                     AR_LOG_VERBOSE(LOG_TAG, "Found Codec sound card");
                     snd_card_found = true;
                     audio_mixer = tmp_mixer;
@@ -1689,7 +1689,7 @@ int32_t mcs_init(void)
                         free(snd_card_name);
                         snd_card_name = NULL;
                     }
-                    mixer_close(tmp_mixer);
+                    mixer_close((struct mixer *)tmp_mixer);
                 }
             }
             snd_card++;
@@ -1853,7 +1853,7 @@ err_snd_name:
         snd_card_name = NULL;
     }
     if (audio_mixer) {
-        mixer_close(audio_mixer);
+        mixer_close((struct mixer *)audio_mixer);
         audio_mixer = NULL;
     }
 err_mcs:
@@ -1877,7 +1877,7 @@ int32_t ats_mcs_deinit(void)
     mixer_close(mcs_info->mixer);
 
     if (audio_mixer)
-        mixer_close(audio_mixer);
+        mixer_close((struct mixer *)audio_mixer);
 
     if (mcs_info->rec_ctxt) {
         free(mcs_info->rec_ctxt);
