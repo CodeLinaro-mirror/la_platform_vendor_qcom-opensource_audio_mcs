@@ -3103,6 +3103,7 @@ int32_t mcs_init(void)
                     strstr(snd_card_name, "alor") ||
                     strstr(snd_card_name, "sun-") ||
                     strstr(snd_card_name, "art") ||
+                    strstr(snd_card_name, "pebble") ||
                     strstr(snd_card_name, "chora") ||
                     strstr(snd_card_name, "hamoa")) {
                     AR_LOG_VERBOSE(LOG_TAG, "Found Codec sound card");
